@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LifeSync | How's your day Nilna?</title>
+    <!-- Dependencies -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/js/all.min.js"></script>
+    
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+        
+        :root {
+            --primary: #6366f1;
+        }
+
+        body { 
+            font-family: 'Plus Jakarta Sans', sans-serif; 
+            background-color: #fafbfc; 
+            margin: 0;
+            padding: 0;
+        }
+
+        .animate-in { 
+            animation: fadeIn 0.5s ease-out; 
+        }
+
+        @keyframes fadeIn { 
+            from { opacity: 0; transform: translateY(10px); } 
+            to { opacity: 1; transform: translateY(0); } 
+        }
+
+        textarea::placeholder { 
+            font-style: italic; 
+            color: #cbd5e1; 
+        }
+
+        /* Sembunyikan scrollbar untuk tampilan minimalis */
+        ::-webkit-scrollbar { 
+            width: 0; 
+            background: transparent; 
+        }
+
+        .tab-content {
+            display: none;
+        }
+
+        .tab-content.active {
+            display: block;
+        }
+    </style>
+</head>
+<body>
+    <div id="app-root">
+        <!-- Loading State -->
+        <div class="h-screen flex items-center justify-center">
+            <div class="animate-pulse flex flex-col items-center gap-4">
+                <div class="h-12 w-12 bg-indigo-600 rounded-2xl"></div>
+                <p class="text-xs font-bold tracking-widest text-slate-400 uppercase">Menyiapkan Ceritamu...</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- Firebase SDK & Application Logic -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js";
+        import { getAuth, onAuthStateChanged, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js";
+        import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-firestore.js";
+
+        // Konfigurasi Firebase (Akan terisi otomatis saat dijalankan di lingkungan Canvas)
+        const firebaseConfig = JSON.parse(window.__firebase_config || '{}');
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'lifesync-nilna';
+        
+        let db, auth, user;
+        let activeTab = 'journal';
+        let selectedDate = new Date().toISOString().split('T')[0];
+        let habitChartInstance = null;
+        let financeChartInstance = null;
+        let saveTimeout = null;
+        
+        const sounds = {
+            click: new Audio('https://assets.mixkit.co/active_storage/sfx/2568/2568-preview.mp3'),
+            success: new Audio('https://assets.mixkit.co/active_storage/sfx/1435/1435-preview.mp3')
+        };
+
+        let userData = {
+            habits: [{ name: 'Baca Buku', streak: 0 }, { name: 'Minum Air', streak: 0 }],
+            tasks: {},
+            finance: [],
+            journal: {}
+        };
+
+        const playSound = (type) => {
+            sounds[type].currentTime = 0;
+            sounds[type].play().catch(() => {});
+        };
+
+        // Inisialisasi Aplikasi
+        window.initApp = async () => {
+            // Jika dijalankan di VS Code tanpa config, kita sediakan fallback kosong agar UI tetap tampil
+            if (!firebaseConfig.apiKey) {
+                console.warn("Firebase config tidak ditemukan. Menjalankan dalam mode lokal.");
+                renderApp();
+                return;
+            }
+
+            const app = initializeApp(firebaseConfig);
+            auth = getAuth(app);
+            db = getFirestore(app);
+
+            try {
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (err) { console.error("Auth Error:", err); }
+
+            onAuthStateChanged(auth, (u) => {
+                user = u;
+                if (user) setupRealtimeListeners();
+                else renderApp();
+            });
+        };
+
+        function setupRealtimeListeners() {
+            if (!user) return;
+            const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'mainData');
+            onSnapshot(docRef, (docSnapshot) => {
+                if (docSnapshot.exists()) {
+                    userData = { ...userData, ...docSnapshot.data() };
+                    renderApp();
+                } else { saveData(); }
+            }, (error) => console.error("Firestore Error:", error));
+        }
+
+        async function saveData() {
+            if (!user) return;
+            const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'mainData');
+            try { await setDoc(docRef, userData); } catch (err) { console.error(err); }
+        }
+
+        function autoSave() {
+            clearTimeout(saveTimeout);
+            saveTimeout = setTimeout(() => {
+                saveData();
+            }, 1000);
+        }
+
+        // Ekspos fungsi ke window agar bisa dipanggil dari HTML string
+        window.switchTab = (tab) => {
+            activeTab = tab;
+            playSound('click');
+            renderApp();
+        };
+
+        window.selectDate = (dateStr) => {
+            selectedDate = dateStr;
+            playSound('click');
+            renderApp();
+        };
+
+        window.handleJournalInput = (el) => {
+            if (!userData.journal) userData.journal = {};
+            userData.journal[selectedDate] = el.value;
+            const statusEl = document.getElementById('save-status');
+            if(statusEl) statusEl.innerText = "Menyimpan...";
+            autoSave();
+        };
+
+        window.addTodo = () => {
+            const input = document.getElementById('todo-input');
+            if (!input.value.trim()) return;
+            if (!userData.tasks) userData.tasks = {};
+            if (!userData.tasks[selectedDate]) userData.tasks[selectedDate] = [];
+            
+            userData.tasks[selectedDate].push({ text: input.value, done: false });
+            input.value = '';
+            playSound('success');
+            saveData();
+            renderApp();
+        };
+
+        window.toggleTodo = (i) => {
+            userData.tasks[selectedDate][i].done = !userData.tasks[selectedDate][i].done;
+            if (userData.tasks[selectedDate][i].done) playSound('success');
+            saveData();
+            renderApp();
+        };
+
+        window.removeTodo = (i) => {
+            userData.tasks[selectedDate].splice(i, 1);
+            saveData();
+            renderApp();
+        };
+
+        window.addHabit = () => {
+            const n = prompt("Apa habit baru yang ingin kamu latih?");
+            if (n) { userData.habits.push({ name: n, streak: 0 }); saveData(); renderApp(); }
+        };
+
+        window.checkHabit = (i) => {
+            userData.habits[i].streak++;
+            playSound('success');
+            saveData();
+            renderApp();
+        };
+
+        window.removeHabit = (i) => {
+            if(confirm("Hapus pelacakan habit ini?")) {
+                userData.habits.splice(i, 1);
+                saveData();
+                renderApp();
+            }
+        };
+
+        window.addFinance = (type) => {
+            const amount = parseInt(document.getElementById('fin-amount').value);
+            const note = document.getElementById('fin-note').value;
+            const cat = document.getElementById('fin-cat').value;
+            if (isNaN(amount) || amount <= 0) return;
+            userData.finance.push({ type, amount, note, category: cat, date: new Date().toISOString() });
+            playSound('success');
+            saveData();
+            renderApp();
+        };
+
+        function renderApp() {
+            const container = document.getElementById('app-root');
+            if (!container) return;
+
+            let content = '';
+            switch(activeTab) {
+                case 'journal': content = renderJournal(); break;
+                case 'habit': content = renderHabit(); break;
+                case 'pocket': content = renderPocket(); break;
+            }
+
+            container.innerHTML = `
+                <nav class="bg-white border-b border-slate-100 p-6 sticky top-0 z-50">
+                    <div class="max-w-2xl mx-auto flex flex-col items-center gap-2">
+                        <h1 class="text-2xl font-bold text-slate-800 tracking-tight">How's your day Nilna?</h1>
+                        <p class="text-xs text-slate-400 font-medium tracking-widest uppercase" id="current-date-display"></p>
+                    </div>
+                </nav>
+
+                <main class="max-w-2xl mx-auto p-4 mb-24 animate-in">
+                    ${content}
+                </main>
+
+                <div class="fixed bottom-6 left-1/2 -translate-x-1/2 bg-white/80 backdrop-blur-xl border border-slate-200/50 p-2 flex gap-2 rounded-3xl shadow-2xl z-50">
+                    ${navBtn('journal', 'fa-book-heart', 'Journal')}
+                    ${navBtn('habit', 'fa-calendar-check', 'Habits')}
+                    ${navBtn('pocket', 'fa-wallet', 'Pocket')}
+                </div>
+            `;
+
+            updateDateDisplay();
+            if (activeTab === 'habit' || activeTab === 'pocket') {
+                requestAnimationFrame(() => updateCharts());
+            }
+        }
+
+        function navBtn(id, icon, label) {
+            const isActive = activeTab === id;
+            return `
+                <button onclick="switchTab('${id}')" class="flex items-center gap-2 px-6 py-3 rounded-2xl transition-all ${isActive ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-500 hover:bg-slate-100'}">
+                    <i class="fas ${icon}"></i>
+                    <span class="text-sm font-bold">${label}</span>
+                </button>
+            `;
+        }
+
+        function renderJournal() {
+            const now = new Date();
+            const year = now.getFullYear();
+            const month = now.getMonth();
+            const daysInMonth = new Date(year, month + 1, 0).getDate();
+
+            return `
+                <div class="space-y-8">
+                    <section>
+                        <h2 class="text-lg font-bold text-slate-800 mb-4">My Journal</h2>
+                        
+                        <div class="bg-white p-6 rounded-3xl shadow-sm border border-slate-100 mb-6">
+                            <div class="grid grid-cols-7 gap-1 text-center text-[10px] font-bold text-slate-300 mb-2">
+                                <div>S</div><div>S</div><div>R</div><div>K</div><div>J</div><div>S</div><div>M</div>
+                            </div>
+                            <div class="grid grid-cols-7 gap-2">
+                                ${Array.from({length: daysInMonth}, (_, i) => {
+                                    const day = i + 1;
+                                    const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+                                    const isSelected = selectedDate === dateStr;
+                                    const hasEntry = userData.journal?.[dateStr] && userData.journal[dateStr].trim() !== "";
+                                    
+                                    return `
+                                        <button onclick="selectDate('${dateStr}')" 
+                                            class="relative aspect-square flex flex-col items-center justify-center rounded-xl text-xs transition-all
+                                            ${isSelected ? 'bg-indigo-600 text-white font-bold' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}">
+                                            ${day}
+                                            ${hasEntry ? '<div class="absolute bottom-1.5 w-1 h-1 rounded-full bg-emerald-400"></div>' : ''}
+                                        </button>
+                                    `;
+                                }).join('')}
+                            </div>
+                            <div class="mt-4 text-center">
+                                <span class="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Melihat Tanggal: ${new Date(selectedDate).toLocaleDateString('id-ID', {day: 'numeric', month: 'long'})}</span>
+                            </div>
+                        </div>
+
+                        <div class="bg-white p-6 rounded-3xl shadow-sm border border-slate-100 mb-6">
+                            <label class="block text-sm font-bold text-slate-700 mb-3 italic">Ada cerita apa hari ini?</label>
+                            <textarea id="journal-input" oninput="handleJournalInput(this)" class="w-full h-40 p-4 rounded-2xl bg-slate-50 border-none outline-none focus:ring-2 focus:ring-indigo-100 text-slate-600 leading-relaxed" placeholder="Tuliskan di sini...">${userData.journal?.[selectedDate] || ''}</textarea>
+                            <div class="mt-2 flex justify-between items-center">
+                                <span id="save-status" class="text-[10px] text-slate-400 font-bold uppercase tracking-widest">Tersimpan otomatis</span>
+                            </div>
+                        </div>
+
+                        <div class="bg-white p-6 rounded-3xl shadow-sm border border-slate-100">
+                            <h3 class="text-sm font-bold text-slate-700 mb-4">To-Do List (${new Date(selectedDate).toLocaleDateString('id-ID', {day: 'numeric', month: 'short'})})</h3>
+                            <div class="flex gap-2 mb-4">
+                                <input type="text" id="todo-input" class="flex-1 bg-slate-50 border-none rounded-xl px-4 py-2 text-sm outline-none" placeholder="Target hari ini...">
+                                <button onclick="addTodo()" class="bg-indigo-600 text-white px-4 py-2 rounded-xl"><i class="fas fa-plus"></i></button>
+                            </div>
+                            <div class="space-y-2">
+                                ${(userData.tasks?.[selectedDate] || []).map((t, i) => `
+                                    <div class="flex items-center gap-3 p-3 bg-slate-50 rounded-xl group">
+                                        <input type="checkbox" ${t.done ? 'checked' : ''} onchange="toggleTodo(${i})" class="w-4 h-4 accent-indigo-600">
+                                        <span class="text-sm ${t.done ? 'line-through text-slate-400' : 'text-slate-600'}">${t.text}</span>
+                                        <button onclick="removeTodo(${i})" class="ml-auto opacity-0 group-hover:opacity-100 text-rose-300"><i class="fas fa-trash-alt"></i></button>
+                                    </div>
+                                `).join('') || '<p class="text-center text-xs text-slate-400 py-4">Belum ada target untuk tanggal ini.</p>'}
+                            </div>
+                        </div>
+                    </section>
+                </div>
+            `;
+        }
+
+        function renderHabit() {
+            return `
+                <div class="space-y-6">
+                    <section>
+                        <div class="flex justify-between items-center mb-4">
+                            <h2 class="text-lg font-bold text-slate-800">Habit Tracker</h2>
+                            <button onclick="addHabit()" class="text-indigo-600 text-xs font-bold">+ Tambah Habit</button>
+                        </div>
+                        
+                        <div class="grid grid-cols-1 gap-3 mb-8">
+                            ${userData.habits?.map((h, i) => `
+                                <div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-100 flex items-center justify-between">
+                                    <div>
+                                        <p class="font-bold text-slate-700 text-sm">${h.name}</p>
+                                        <p class="text-[10px] text-slate-400 tracking-wider font-bold">STREAK: ${h.streak || 0} HARI</p>
+                                    </div>
+                                    <div class="flex gap-2">
+                                        <button onclick="removeHabit(${i})" class="w-10 h-10 rounded-xl text-rose-300 hover:bg-rose-50 transition-colors"><i class="fas fa-trash"></i></button>
+                                        <button onclick="checkHabit(${i})" class="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 hover:bg-indigo-600 hover:text-white transition-colors">
+                                            <i class="fas fa-check"></i>
+                                        </button>
+                                    </div>
+                                </div>
+                            `).join('') || '<p class="text-center text-xs text-slate-400">Belum ada habit.</p>'}
+                        </div>
+
+                        <div class="bg-white p-6 rounded-3xl shadow-sm border border-slate-100">
+                            <p class="text-xs font-bold text-slate-400 mb-4 uppercase tracking-widest">Progress Bulanan</p>
+                            <div class="h-48">
+                                <canvas id="habitChart"></canvas>
+                            </div>
+                        </div>
+                    </section>
+                </div>
+            `;
+        }
+
+        function renderPocket() {
+            const incomes = userData.finance?.filter(f => f.type === 'in').reduce((a, b) => a + b.amount, 0) || 0;
+            const expenses = userData.finance?.filter(f => f.type === 'out').reduce((a, b) => a + b.amount, 0) || 0;
+
+            return `
+                <div class="space-y-6">
+                    <section>
+                        <h2 class="text-lg font-bold text-slate-800 mb-4">My Pocket</h2>
+                        
+                        <div class="grid grid-cols-2 gap-4 mb-6">
+                            <div class="bg-emerald-500 p-4 rounded-3xl text-white shadow-lg">
+                                <p class="text-[10px] font-bold opacity-80 uppercase">Incomes</p>
+                                <p class="text-lg font-bold">Rp ${incomes.toLocaleString('id-ID')}</p>
+                            </div>
+                            <div class="bg-rose-500 p-4 rounded-3xl text-white shadow-lg">
+                                <p class="text-[10px] font-bold opacity-80 uppercase">Expenses</p>
+                                <p class="text-lg font-bold">Rp ${expenses.toLocaleString('id-ID')}</p>
+                            </div>
+                        </div>
+
+                        <div class="bg-white p-6 rounded-3xl shadow-sm border border-slate-100 mb-6">
+                            <p class="text-xs font-bold text-slate-700 mb-4">Catat Transaksi</p>
+                            <div class="space-y-3">
+                                <input type="text" id="fin-note" class="w-full bg-slate-50 border-none rounded-xl px-4 py-2 text-sm outline-none" placeholder="Keterangan...">
+                                <div class="flex gap-2">
+                                    <input type="number" id="fin-amount" class="flex-1 bg-slate-50 border-none rounded-xl px-4 py-2 text-sm outline-none" placeholder="Jumlah (Rp)...">
+                                    <select id="fin-cat" class="bg-slate-50 border-none rounded-xl px-3 py-2 text-xs outline-none">
+                                        <option>Makan</option>
+                                        <option>Transport</option>
+                                        <option>Belanja</option>
+                                        <option>Lainnya</option>
+                                    </select>
+                                </div>
+                                <div class="flex gap-2 pt-2">
+                                    <button onclick="addFinance('in')" class="flex-1 bg-emerald-100 text-emerald-700 font-bold py-3 rounded-xl text-xs uppercase tracking-wider">Pemasukan</button>
+                                    <button onclick="addFinance('out')" class="flex-1 bg-rose-100 text-rose-700 font-bold py-3 rounded-xl text-xs uppercase tracking-wider">Pengeluaran</button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="bg-white p-6 rounded-3xl shadow-sm border border-slate-100">
+                            <p class="text-xs font-bold text-slate-400 mb-4 uppercase tracking-widest">Analisis Pengeluaran</p>
+                            <div class="h-64">
+                                <canvas id="financeChart"></canvas>
+                            </div>
+                        </div>
+                    </section>
+                </div>
+            `;
+        }
+
+        function updateCharts() {
+            if (habitChartInstance) habitChartInstance.destroy();
+            if (financeChartInstance) financeChartInstance.destroy();
+
+            const hCtx = document.getElementById('habitChart');
+            if (hCtx) {
+                habitChartInstance = new Chart(hCtx, {
+                    type: 'bar',
+                    data: {
+                        labels: userData.habits.map(h => h.name),
+                        datasets: [{
+                            data: userData.habits.map(h => h.streak),
+                            backgroundColor: '#6366f1',
+                            borderRadius: 8
+                        }]
+                    },
+                    options: { 
+                        responsive: true, maintainAspectRatio: false,
+                        plugins: { legend: { display: false } },
+                        scales: { y: { beginAtZero: true, grid: { display: false } } }
+                    }
+                });
+            }
+
+            const fCtx = document.getElementById('financeChart');
+            if (fCtx) {
+                const cats = ['Makan', 'Transport', 'Belanja', 'Lainnya'];
+                const data = cats.map(c => userData.finance.filter(f => f.type === 'out' && f.category === c).reduce((a, b) => a + b.amount, 0));
+                
+                financeChartInstance = new Chart(fCtx, {
+                    type: 'doughnut',
+                    data: {
+                        labels: cats,
+                        datasets: [{
+                            data: data.every(v => v === 0) ? [1,1,1,1] : data,
+                            backgroundColor: ['#10b981', '#3b82f6', '#f59e0b', '#f43f5e']
+                        }]
+                    },
+                    options: { responsive: true, maintainAspectRatio: false }
+                });
+            }
+        }
+
+        function updateDateDisplay() {
+            const el = document.getElementById('current-date-display');
+            if (el) {
+                const now = new Date();
+                el.innerText = now.toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+            }
+        }
+
+        // Start App
+        window.addEventListener('load', initApp);
+    </script>
+</body>
+</html>
